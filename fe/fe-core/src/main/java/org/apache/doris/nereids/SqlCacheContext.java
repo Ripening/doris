@@ -27,6 +27,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.cache.SqlCacheMetadataVersions;
 import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
@@ -497,8 +498,14 @@ public class SqlCacheContext {
         }
     }
 
-    /** Preserve table-wide validation for metadata aggregates. */
+    /** Record the whole-table dependency of a metadata aggregate folded into a constant. */
     public synchronized void useOlapTableVersion(OlapTable table) {
+        // During journal replay, cloud FEs can see the same table version but different partitions.
+        // The folded aggregate has no scan to distinguish those results in the shared SQL cache.
+        if (Config.isCloudMode() && table.isPartitionedTable()) {
+            setCannotProcessExpression(true);
+            return;
+        }
         for (TableVersion version : usedTables.values()) {
             if (version.id == table.getId() && version.olapVersion != null) {
                 version.olapVersion.useTableVersion();

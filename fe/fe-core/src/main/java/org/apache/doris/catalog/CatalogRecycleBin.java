@@ -250,6 +250,14 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             Range<PartitionKey> range, PartitionItem listPartitionItem, DataProperty dataProperty,
             ReplicaAllocation replicaAlloc, boolean isInMemory, boolean isMutable,
             TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat) {
+        return recyclePartition(dbId, tableId, tableName, partition, range, listPartitionItem, dataProperty,
+                replicaAlloc, isInMemory, isMutable, invertedIndexFileStorageFormat, false);
+    }
+
+    boolean recyclePartition(long dbId, long tableId, String tableName, Partition partition,
+            Range<PartitionKey> range, PartitionItem listPartitionItem, DataProperty dataProperty,
+            ReplicaAllocation replicaAlloc, boolean isInMemory, boolean isMutable,
+            TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat, boolean tableVersionUpdated) {
         writeLock();
         try {
             if (idToPartition.containsKey(partition.getId())) {
@@ -261,6 +269,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             RecyclePartitionInfo partitionInfo = new RecyclePartitionInfo(dbId, tableId, partition,
                     range, listPartitionItem, dataProperty, replicaAlloc, isInMemory, isMutable,
                     invertedIndexFileStorageFormat);
+            partitionInfo.tableVersionUpdated = tableVersionUpdated;
             idToRecycleTime.put(partition.getId(), System.currentTimeMillis());
             idToPartition.put(partition.getId(), partitionInfo);
             dbTblIdPartitionNameToIds.computeIfAbsent(Pair.of(dbId, tableId), k -> new ConcurrentHashMap<>())
@@ -653,7 +662,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                         continue;
                     }
                     Partition partition = partitionInfo.getPartition();
-                    Env.getCurrentEnv().onErasePartition(partition);
+                    Env.getCurrentEnv().onErasePartition(partition, partitionInfo.tableVersionUpdated);
                     idToRecycleTime.remove(partitionId);
 
                     dbTblIdPartitionNameToIds.computeIfPresent(
@@ -717,7 +726,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 }
                 Partition partition = partitionInfo.getPartition();
 
-                Env.getCurrentEnv().onErasePartition(partition);
+                Env.getCurrentEnv().onErasePartition(partition, partitionInfo.tableVersionUpdated);
                 idToPartition.remove(partitionId);
                 idToRecycleTime.remove(partitionId);
 
@@ -759,7 +768,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                     });
 
             Partition partition = partitionInfo.getPartition();
-            Env.getCurrentEnv().onErasePartition(partition);
+            Env.getCurrentEnv().onErasePartition(partition, partitionInfo.tableVersionUpdated);
 
             LOG.info("replay erase partition[{}]", partitionId);
         } finally {
@@ -1036,16 +1045,22 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         return true;
     }
 
-    public void recoverPartition(long dbId, OlapTable table, String partitionName,
+    /** Validate before a Cloud RPC and pin the selected partition ID. Caller holds the table read lock. */
+    public long getRecoverPartitionId(OlapTable table, String partitionName, long partitionIdToRecover,
+            String newPartitionName) throws DdlException {
+        return checkRecoverPartition(table, partitionName, partitionIdToRecover, newPartitionName)
+                .first.getPartition().getId();
+    }
+
+    private Pair<RecyclePartitionInfo, PartitionItem> checkRecoverPartition(OlapTable table, String partitionName,
             long partitionIdToRecover, String newPartitionName) throws DdlException {
-        writeLock();
+        readLock();
         try {
             if (table.getType() == TableType.MATERIALIZED_VIEW) {
                 throw new DdlException("Can not recover partition in materialized view: " + table.getName());
             }
 
             long recycleTime = -1;
-            // make sure to get db write lock
             RecyclePartitionInfo recoverPartitionInfo = null;
 
             Iterator<Map.Entry<Long, RecyclePartitionInfo>> iterator = idToPartition.entrySet().iterator();
@@ -1106,6 +1121,24 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 if (table.checkPartitionNameExist(newPartitionName)) {
                     throw new DdlException("Partition name[" + newPartitionName + "] is already used");
                 }
+            }
+            return Pair.of(recoverPartitionInfo, recoverItem);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    public void recoverPartition(long dbId, OlapTable table, String partitionName,
+            long partitionIdToRecover, String newPartitionName) throws DdlException {
+        writeLock();
+        try {
+            Pair<RecyclePartitionInfo, PartitionItem> checked = checkRecoverPartition(
+                    table, partitionName, partitionIdToRecover, newPartitionName);
+            RecyclePartitionInfo recoverPartitionInfo = checked.first;
+            PartitionItem recoverItem = checked.second;
+            PartitionInfo partitionInfo = table.getPartitionInfo();
+            Partition recoverPartition = recoverPartitionInfo.getPartition();
+            if (!Strings.isNullOrEmpty(newPartitionName)) {
                 recoverPartition.setName(newPartitionName);
             }
 
@@ -1370,7 +1403,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             }
 
             Partition partition = partitionInfo.getPartition();
-            Env.getCurrentEnv().onErasePartition(partition);
+            Env.getCurrentEnv().onErasePartition(partition, partitionInfo.tableVersionUpdated);
 
             idToPartition.remove(partitionId);
             idToRecycleTime.remove(partitionId);
@@ -1860,6 +1893,10 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         private boolean isMutable = true;
         @SerializedName("iifsf")
         private TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat;
+
+        // Older images have no marker and must keep the original hasData() check at erase time.
+        @SerializedName("tableVersionUpdated")
+        private boolean tableVersionUpdated;
 
         public RecyclePartitionInfo() {
             // for persist

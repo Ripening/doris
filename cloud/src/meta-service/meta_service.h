@@ -167,6 +167,18 @@ public:
                      const GetVersionRequest* request, GetVersionResponse* response,
                      ::google::protobuf::Closure* done) override;
 
+    /**
+     * Advance table_version atomically in a single FDB transaction for one or more tables
+     * before the FE publishes a change to visible data (e.g. RECOVER PARTITION).
+     *
+     * @param request  Contains cloud_unique_id, db_id and non-empty table_ids.
+     * @param response Returns updated table_versions corresponding 1-to-1 with request.table_ids.
+     */
+    void update_table_version(::google::protobuf::RpcController* controller,
+                              const UpdateTableVersionRequest* request,
+                              UpdateTableVersionResponse* response,
+                              ::google::protobuf::Closure* done) override;
+
     void get_table_stream_offset(::google::protobuf::RpcController* controller,
                                  const GetTableStreamOffsetRequest* request,
                                  GetTableStreamOffsetResponse* response,
@@ -669,6 +681,13 @@ public:
                      const GetVersionRequest* request, GetVersionResponse* response,
                      ::google::protobuf::Closure* done) override {
         call_impl(&cloud::MetaService::get_version, controller, request, response, done);
+    }
+
+    void update_table_version(::google::protobuf::RpcController* controller,
+                              const UpdateTableVersionRequest* request,
+                              UpdateTableVersionResponse* response,
+                              ::google::protobuf::Closure* done) override {
+        call_impl(&cloud::MetaService::update_table_version, controller, request, response, done);
     }
 
     void get_table_stream_offset(::google::protobuf::RpcController* controller,

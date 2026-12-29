@@ -57,6 +57,7 @@ import org.apache.doris.clone.DynamicPartitionScheduler;
 import org.apache.doris.clone.TabletChecker;
 import org.apache.doris.clone.TabletScheduler;
 import org.apache.doris.clone.TabletSchedulerStat;
+import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.cloud.snapshot.CloudSnapshotHandler;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
@@ -3922,7 +3923,8 @@ public class Env {
         getInternalCatalog().replayAddPartition(info);
     }
 
-    public void dropPartition(Database db, OlapTable olapTable, DropPartitionOp dropPartitionOp) throws DdlException {
+    public void dropPartition(Database db, OlapTable olapTable, DropPartitionOp dropPartitionOp)
+            throws DdlException {
         getInternalCatalog().dropPartition(db, olapTable, dropPartitionOp);
     }
 
@@ -7140,7 +7142,8 @@ public class Env {
         String table = command.getTable();
         long partitionId = command.getPartitionId();
         long visibleVersion = command.getVisibleVersion();
-        int setSuccess = setPartitionVersionInternal(database, table, partitionId, visibleVersion, false);
+        int setSuccess = setPartitionVersionInternal(
+                new SetPartitionVersionOperationLog(database, table, partitionId, visibleVersion), false);
         if (setSuccess == -1) {
             throw new DdlException("Failed to set partition visible version to " + visibleVersion + ". " + "Partition "
                     + partitionId + " not exists. Database " + database + ", Table " + table + ".");
@@ -7279,28 +7282,45 @@ public class Env {
         }
     }
 
-    /*
-     * The entry of replacing partitions with temp partitions.
+    /** Resolve both sides in statement order under the table lock. */
+    public static List<Partition> getReplacePartitions(OlapTable olapTable, ReplacePartitionOp op)
+            throws DdlException {
+        List<Partition> affected = new ArrayList<>();
+        for (String partName : op.getPartitionNames()) {
+            Partition partition = olapTable.getPartition(partName, false);
+            if (partition == null) {
+                throw new DdlException("Partition[" + partName + "] does not exist");
+            }
+            affected.add(partition);
+        }
+        for (String partName : op.getTempPartitionNames()) {
+            Partition partition = olapTable.getPartition(partName, true);
+            if (partition == null) {
+                throw new DdlException("Temp partition[" + partName + "] does not exist");
+            }
+            affected.add(partition);
+        }
+        return affected;
+    }
+
+    /**
+     * Replace formal partitions with temporary partitions.
      */
     public void replaceTempPartition(Database db, OlapTable olapTable, ReplacePartitionOp replacePartitionOp)
             throws DdlException {
+        replaceTempPartition(db, olapTable, replacePartitionOp, false);
+    }
+
+    /** The version decision applies to all old partitions in this replacement. */
+    public void replaceTempPartition(Database db, OlapTable olapTable, ReplacePartitionOp replacePartitionOp,
+            boolean tableVersionUpdated) throws DdlException {
         Preconditions.checkState(olapTable.isWriteLockHeldByCurrentThread());
         List<String> partitionNames = replacePartitionOp.getPartitionNames();
         List<String> tempPartitionNames = replacePartitionOp.getTempPartitionNames();
         boolean isStrictRange = replacePartitionOp.isStrictRange();
         boolean useTempPartitionName = replacePartitionOp.useTempPartitionName();
         boolean isForceDropOld = replacePartitionOp.isForceDropOldPartition();
-        // check partition exist
-        for (String partName : partitionNames) {
-            if (!olapTable.checkPartitionNameExist(partName, false)) {
-                throw new DdlException("Partition[" + partName + "] does not exist");
-            }
-        }
-        for (String partName : tempPartitionNames) {
-            if (!olapTable.checkPartitionNameExist(partName, true)) {
-                throw new DdlException("Temp partition[" + partName + "] does not exist");
-            }
-        }
+        List<Partition> affected = getReplacePartitions(olapTable, replacePartitionOp);
         if (isStrictRange) {
             Map<String, Long> replacedPartitions = Maps.newHashMapWithExpectedSize(partitionNames.size());
             for (String partitionName : partitionNames) {
@@ -7314,20 +7334,15 @@ public class Env {
                     new BaseTableInfo(olapTable), "Base table partitions were replaced without changelog");
         }
         List<Long> replacedPartitionIds = olapTable.replaceTempPartitions(db.getId(), partitionNames,
-                tempPartitionNames, isStrictRange,
-                useTempPartitionName, isForceDropOld);
+                tempPartitionNames, isStrictRange, useTempPartitionName, isForceDropOld, tableVersionUpdated);
         long version = 0L;
         long versionTime = System.currentTimeMillis();
-        // In cloud mode, the internal partition deletion logic will update the table version,
-        // so here we only need to handle non-cloud mode.
-        if (Config.isNotCloudMode()) {
+        if (Config.isNotCloudMode() && (isForceDropOld || affected.stream().anyMatch(Partition::hasData))) {
             version = olapTable.getNextVersion();
             olapTable.updateVisibleVersionAndTime(version, versionTime);
         } else {
-            // Invalidate sorted partition cache for this table to avoid stale cache after partition replacement.
-            // In non-cloud mode, the version update above would also trigger cache invalidation on next query,
-            // but in cloud mode, getVisibleVersion() fetches version from meta service via RPC,
-            // so the local version update may not be reflected. Explicit invalidation is needed.
+            // Empty replacements and Cloud operations can change partition IDs without a local version bump.
+            // Evict the old ranges before releasing the table lock.
             Env.getCurrentEnv().getSortedPartitionsCacheManager()
                     .invalidateTable(db.getCatalog().getName(), db.getFullName(), olapTable.getName());
         }
@@ -7349,6 +7364,7 @@ public class Env {
                 partitionNames, tempPartitionNames, replacedPartitionIds, isStrictRange, useTempPartitionName, version,
                 versionTime,
                 isForceDropOld);
+        info.setTableVersionUpdated(tableVersionUpdated);
         editLog.logReplaceTempPartition(info);
         LOG.info("finished to replace partitions {} with temp partitions {} from table: {}",
                 replacePartitionOp.getPartitionNames(),
@@ -7366,17 +7382,17 @@ public class Env {
         try {
             olapTable.replaceTempPartitions(dbId, replaceTempPartitionLog.getPartitions(),
                     replaceTempPartitionLog.getTempPartitions(), replaceTempPartitionLog.isStrictRange(),
-                    replaceTempPartitionLog.useTempPartitionName(), replaceTempPartitionLog.isForce());
-            // In cloud mode, the internal partition deletion logic will update the table version,
-            // so here we only need to handle non-cloud mode.
-            if (Config.isNotCloudMode()) {
+                    replaceTempPartitionLog.useTempPartitionName(), replaceTempPartitionLog.isForce(),
+                    replaceTempPartitionLog.isTableVersionUpdated());
+            if (Config.isNotCloudMode()
+                    && replaceTempPartitionLog.getVersion() > TableAttributes.TABLE_INIT_VERSION) {
                 olapTable.updateVisibleVersionAndTime(replaceTempPartitionLog.getVersion(),
                         replaceTempPartitionLog.getVersionTime());
             } else {
-                // Invalidate sorted partition cache for this table to avoid stale cache after partition replacement.
-                // In non-cloud mode, the version update above would also trigger cache invalidation on next query,
-                // but in cloud mode, getVisibleVersion() fetches version from meta service via RPC,
-                // so the local version update may not be reflected. Explicit invalidation is needed.
+                if (Config.isCloudMode() && !replaceTempPartitionLog.isForce()) {
+                    olapTable.invalidateCachedTableVersion();
+                }
+                // Readers may acquire the table lock before EditLog calls onTableChanged.
                 Env.getCurrentEnv().getSortedPartitionsCacheManager()
                         .invalidateTable(db.getCatalog().getName(), db.getFullName(), olapTable.getName());
             }
@@ -7592,6 +7608,10 @@ public class Env {
     }
 
     public void onErasePartition(Partition partition) {
+        onErasePartition(partition, false);
+    }
+
+    void onErasePartition(Partition partition, boolean tableVersionUpdated) {
         // remove tablet in inverted index
         TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
         for (MaterializedIndex index : partition.getMaterializedIndices(IndexExtState.ALL, true)) {
@@ -7600,12 +7620,11 @@ public class Env {
             }
         }
 
-        getInternalCatalog().erasePartitionDropBackendReplicas(Lists.newArrayList(partition));
+        getInternalCatalog().erasePartitionDropBackendReplicas(Lists.newArrayList(partition), tableVersionUpdated);
     }
 
     public void replaySetPartitionVersion(SetPartitionVersionOperationLog log) throws DdlException {
-        int setSuccess = setPartitionVersionInternal(log.getDatabase(), log.getTable(),
-                log.getPartitionId(), log.getVisibleVersion(), true);
+        int setSuccess = setPartitionVersionInternal(log, true);
         if (setSuccess == -1) {
             LOG.warn("Failed to set partition visible version to {}. "
                     + "Database {}, Table {}, Partition {} not exists.", log.getDatabase(), log.getTable(),
@@ -7613,8 +7632,11 @@ public class Env {
         }
     }
 
-    public int setPartitionVersionInternal(String database, String table, long partitionId,
-                                           long visibleVersion, boolean isReplay) throws DdlException {
+    private int setPartitionVersionInternal(SetPartitionVersionOperationLog log, boolean isReplay) throws DdlException {
+        String database = log.getDatabase();
+        String table = log.getTable();
+        long partitionId = log.getPartitionId();
+        long visibleVersion = log.getVisibleVersion();
         int result = -1;
         Database db = getInternalCatalog().getDbOrDdlException(database);
         OlapTable olapTable = db.getOlapTableOrDdlException(table);
@@ -7626,9 +7648,14 @@ public class Env {
                 partition.updateVisibleVersion(visibleVersion);
                 partition.setNextVersion(visibleVersion + 1);
                 result = 0;
+                if (!isReplay && Config.isNotCloudMode() && oldVersion != visibleVersion) {
+                    log.setTableVersion(olapTable.getNextVersion(), System.currentTimeMillis());
+                }
+                // Old journals lack the table version. Never derive one during replay.
+                if (log.getTableVersion() > 0) {
+                    olapTable.updateVisibleVersionAndTime(log.getTableVersion(), log.getTableVersionTime());
+                }
                 if (!isReplay) {
-                    SetPartitionVersionOperationLog log = new SetPartitionVersionOperationLog(
-                            database, table, partitionId, visibleVersion);
                     getEditLog().logSetPartitionVersion(log);
                 }
                 LOG.info("set partition {} visible version from {} to {}. Database {}, Table {}, is replay:"
@@ -7950,10 +7977,8 @@ public class Env {
     /**
      * Invalidate caches after {@code RECOVER PARTITION} (and its replay) for {@code table}.
      *
-     * <p>In Cloud mode, partition recovery does not advance the MetaService table version, so
-     * SQL, sorted-partition, and simple-aggregate caches are invalidated for {@code table} while
-     * leaving MTMV rewrite caches untouched (matching pre-change Cloud behavior so an MTMV cannot
-     * regenerate a plan against a recovered partition while its MetaService table version matches).
+     * <p>Cloud recovery advances the MS version before publishing the partition. On both the master and
+     * replaying FEs, expire local version caches before releasing the table lock, even if a push was lost.
      * In shared-nothing mode, the caller already bumped {@code table.visibleVersion} under lock,
      * so advancing only existing SQL revision cells keeps unrelated late-binding statements
      * eligible for SQL-cache publication.
@@ -7964,6 +7989,15 @@ public class Env {
                 : new FullTableName(db.getCatalog().getName(), db.getFullName(), table.getName());
         long tableId = table.getId();
         if (Config.isCloudMode()) {
+            table.versionWriteLock();
+            try {
+                table.invalidateCachedTableVersion();
+                for (Partition partition : table.getAllPartitions()) {
+                    ((CloudPartition) partition).invalidateCachedVisibleVersion();
+                }
+            } finally {
+                table.versionWriteUnlock();
+            }
             invalidateCache("SQL", () -> getSqlCacheManager().invalidateAboutTable(tableId, name));
             invalidateCache("sorted partitions", () -> {
                 getSortedPartitionsCacheManager().invalidateTable(tableId);

@@ -48,6 +48,8 @@ public class DropPartitionInfo implements Writable {
     private long version = 0L;
     @SerializedName(value = "versionTime")
     private long versionTime = 0L;
+    @SerializedName(value = "tableVersionUpdated")
+    private boolean tableVersionUpdated;
 
     public DropPartitionInfo(Long dbId, Long tableId, Long partitionId, String partitionName,
             boolean isTempPartition, boolean forceDrop, long recycleTime, long version, long versionTime) {
@@ -103,6 +105,14 @@ public class DropPartitionInfo implements Writable {
         return recycleTime;
     }
 
+    public boolean isTableVersionUpdated() {
+        return tableVersionUpdated;
+    }
+
+    public void setTableVersionUpdated(boolean tableVersionUpdated) {
+        this.tableVersionUpdated = tableVersionUpdated;
+    }
+
     public long getVersion() {
         return version;
     }
@@ -152,6 +162,7 @@ public class DropPartitionInfo implements Writable {
                 && (partitionName.equals(info.partitionName))
                 && (isTempPartition == info.isTempPartition)
                 && (forceDrop == info.forceDrop)
-                && (recycleTime == info.recycleTime);
+                && (recycleTime == info.recycleTime)
+                && (tableVersionUpdated == info.tableVersionUpdated);
     }
 }

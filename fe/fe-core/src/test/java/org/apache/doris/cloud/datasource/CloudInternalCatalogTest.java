@@ -32,6 +32,9 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.RowTtlConfig;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.cloud.catalog.CloudEnv;
+import org.apache.doris.cloud.catalog.CloudFEVersionSynchronizer;
+import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.cloud.catalog.CloudReplica;
 import org.apache.doris.cloud.catalog.CloudTablet;
 import org.apache.doris.cloud.persist.UpdateCloudReplicaInfo;
@@ -41,6 +44,7 @@ import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionOp;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TCompressionType;
@@ -101,6 +105,100 @@ public class CloudInternalCatalogTest {
     @AfterEach
     public void tearDownReplayCatalog() {
         envMockedStatic.close();
+    }
+
+    @Test
+    public void testErasePartitionSkipsOnlyVersionAlreadyUpdated() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        envMockedStatic.when(Env::getCurrentEnv).thenReturn(env);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        CloudPartition part = Mockito.mock(CloudPartition.class);
+        CloudTablet tablet = Mockito.mock(CloudTablet.class);
+        CloudReplica replica = Mockito.mock(CloudReplica.class);
+        Mockito.when(part.getId()).thenReturn(PARTITION_ID);
+        Mockito.when(part.getDbId()).thenReturn(DB_ID);
+        Mockito.when(part.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true))
+                .thenReturn(List.of(materializedIndex));
+        Mockito.when(materializedIndex.getId()).thenReturn(INDEX_ID);
+        Mockito.when(materializedIndex.getTablets()).thenReturn(List.of(tablet));
+        Mockito.when(tablet.getCloudReplica()).thenReturn(replica);
+        Mockito.when(replica.getTableId()).thenReturn(TABLE_ID);
+        Mockito.doNothing().when(catalog).dropCloudPartition(Mockito.eq(DB_ID), Mockito.eq(TABLE_ID),
+                Mockito.eq(List.of(PARTITION_ID)), Mockito.eq(List.of(INDEX_ID)), Mockito.anyBoolean());
+
+        catalog.erasePartitionDropBackendReplicas(List.of(part), true);
+        Mockito.verify(part, Mockito.never()).hasData();
+        Mockito.verify(catalog).dropCloudPartition(DB_ID, TABLE_ID, List.of(PARTITION_ID), List.of(INDEX_ID), false);
+
+        Mockito.when(part.hasData()).thenReturn(true, false);
+        catalog.erasePartitionDropBackendReplicas(List.of(part));
+        catalog.erasePartitionDropBackendReplicas(List.of(part), false);
+        Mockito.verify(catalog).dropCloudPartition(DB_ID, TABLE_ID, List.of(PARTITION_ID), List.of(INDEX_ID), true);
+        Mockito.verify(catalog, Mockito.times(2)).dropCloudPartition(DB_ID, TABLE_ID,
+                List.of(PARTITION_ID), List.of(INDEX_ID), false);
+    }
+
+    @Test
+    public void testVersionRequestRequiresCompleteBatch() throws Exception {
+        OlapTable first = Mockito.mock(OlapTable.class);
+        OlapTable second = Mockito.mock(OlapTable.class);
+        Mockito.when(first.getId()).thenReturn(12L);
+        Mockito.when(second.getId()).thenReturn(7L);
+        List<OlapTable> targets = List.of(first, second);
+        try (MockedStatic<MetaServiceProxy> proxies = Mockito.mockStatic(MetaServiceProxy.class)) {
+            MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+            proxies.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            Cloud.UpdateTableVersionResponse.Builder response = Cloud.UpdateTableVersionResponse.newBuilder()
+                    .setStatus(Cloud.MetaServiceResponseStatus.newBuilder().setCode(Cloud.MetaServiceCode.OK));
+            Mockito.when(proxy.updateTableVersion(Mockito.any())).thenReturn(
+                    response.addTableVersions(10).build(), response.addTableVersions(0).build(),
+                    response.setTableVersions(1, 4).build());
+            Assertions.assertThrows(DdlException.class, () -> catalog.requestTableVersions(DB_ID, targets));
+            Assertions.assertThrows(DdlException.class, () -> catalog.requestTableVersions(DB_ID, targets));
+            List<Long> versions = catalog.requestTableVersions(DB_ID, targets);
+            Assertions.assertEquals(List.of(10L, 4L), versions);
+            Assertions.assertTrue(CloudInternalCatalog.versionsAreFresh(targets, versions));
+            Mockito.when(second.getCachedTableVersion()).thenReturn(4L);
+            Assertions.assertFalse(CloudInternalCatalog.versionsAreFresh(targets, versions));
+            Mockito.verify(first, Mockito.never()).setCachedTableVersion(Mockito.anyLong());
+        }
+    }
+
+    @Test
+    public void testEmptyDropPreRequestsVersionAndRetriesOnConflict() throws Exception {
+        Database db = Mockito.mock(Database.class);
+        OlapTable table = Mockito.mock(OlapTable.class);
+        CloudPartition part = Mockito.mock(CloudPartition.class);
+        DropPartitionOp drop = new DropPartitionOp(false, "p", false, false);
+        CloudEnv cloudEnv = Mockito.mock(CloudEnv.class);
+        CloudFEVersionSynchronizer sync = Mockito.mock(CloudFEVersionSynchronizer.class);
+        envMockedStatic.when(Env::getCurrentEnv).thenReturn(cloudEnv);
+        Mockito.when(cloudEnv.getCloudFEVersionSynchronizer()).thenReturn(sync);
+        Mockito.when(db.getId()).thenReturn(DB_ID);
+        Mockito.when(db.getFullName()).thenReturn("db");
+        Mockito.doReturn(db).when(catalog).getDbNullable("db");
+        Mockito.when(table.getId()).thenReturn(TABLE_ID);
+        Mockito.when(table.getName()).thenReturn("t");
+        Mockito.when(db.getTableNullable(TABLE_ID)).thenReturn(table);
+        Mockito.when(db.getTableNullable("t")).thenReturn(table);
+        Mockito.when(table.getPartition("p", false)).thenReturn(part);
+        Mockito.when(table.getCachedTableVersion()).thenReturn(4L);
+        Mockito.when(part.getCachedVisibleVersion()).thenReturn(Partition.PARTITION_INIT_VERSION);
+        Mockito.doReturn(List.of(4L)).when(catalog).requestTableVersions(DB_ID, List.of(table));
+        Mockito.doNothing().when(catalog).dropPartition(db, table, drop, true);
+
+        Assertions.assertThrows(DdlException.class, () -> catalog.dropPartitionWithVersion(db, table, drop, null));
+        Mockito.verify(catalog, Mockito.times(3)).requestTableVersions(DB_ID, List.of(table));
+        Mockito.verify(catalog, Mockito.never()).dropPartition(Mockito.eq(db), Mockito.eq(table),
+                Mockito.eq(drop), Mockito.anyBoolean());
+        Mockito.verify(sync, Mockito.never()).pushVersionAsync(Mockito.anyLong(), Mockito.any(), Mockito.anyLong());
+
+        Mockito.doReturn(List.of(5L)).when(catalog).requestTableVersions(DB_ID, List.of(table));
+        catalog.dropPartitionWithVersion(db, table, drop, null);
+        Mockito.verify(catalog, Mockito.times(4)).requestTableVersions(DB_ID, List.of(table));
+        Mockito.verify(catalog).dropPartition(db, table, drop, true);
+        Mockito.verify(table).setCachedTableVersion(5L);
+        Mockito.verify(sync).pushVersionAsync(DB_ID, table, 5L);
     }
 
     @Test

@@ -54,6 +54,8 @@ public class ReplacePartitionOperationLog implements Writable {
     private long version = 0L;
     @SerializedName(value = "versionTime")
     private long versionTime = 0L;
+    @SerializedName(value = "tableVersionUpdated")
+    private boolean tableVersionUpdated;
     @SerializedName(value = "force")
     private boolean force = false;
     @SerializedName(value = "partitionIds")
@@ -103,6 +105,14 @@ public class ReplacePartitionOperationLog implements Writable {
 
     public boolean useTempPartitionName() {
         return useTempPartitionName;
+    }
+
+    public boolean isTableVersionUpdated() {
+        return tableVersionUpdated;
+    }
+
+    public void setTableVersionUpdated(boolean tableVersionUpdated) {
+        this.tableVersionUpdated = tableVersionUpdated;
     }
 
     public long getVersion() {

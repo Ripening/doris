@@ -40,6 +40,7 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RangePartitionInfo;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
@@ -733,6 +734,7 @@ public class DynamicPartitionScheduler extends MasterDaemon {
 
             ArrayList<AddPartitionOp> addPartitionOps = new ArrayList<>();
             ArrayList<DropPartitionOp> dropPartitionOps = new ArrayList<>();
+            Map<String, Long> dropIds = new HashMap<>();
             String tableName = null;
             boolean skipAddPartition = false;
             OlapTable olapTable;
@@ -800,6 +802,12 @@ public class DynamicPartitionScheduler extends MasterDaemon {
                         dropPartitionOps = getDropPartitionOpForDynamic(db, olapTable, partitionColumn,
                                 partitionFormat);
                     }
+                    if (!executeFirstTime && Config.isCloudMode() && !Config.enable_check_compatibility_mode) {
+                        for (DropPartitionOp op : dropPartitionOps) {
+                            String name = op.getPartitionName();
+                            dropIds.put(name, olapTable.getPartition(name, false).getId());
+                        }
+                    }
                 }
                 tableName = olapTable.getName();
             } catch (Exception e) {
@@ -813,15 +821,29 @@ public class DynamicPartitionScheduler extends MasterDaemon {
             }
 
             for (DropPartitionOp dropPartitionOp : dropPartitionOps) {
-                if (!olapTable.writeLockIfExist()) {
-                    continue;
-                }
                 try {
                     if (VariableMgr.isDynamicPartitionDropProtectionEnabled()) {
                         logDynamicPartitionDropProtection(db, olapTable);
                         break;
                     }
-                    Env.getCurrentEnv().dropPartition(db, olapTable, dropPartitionOp);
+                    // CREATE TABLE runs its first scheduling pass under an outer table lock.
+                    if (!dropIds.isEmpty() && Env.getCurrentInternalCatalog() instanceof CloudInternalCatalog cloud) {
+                        cloud.dropPartitionWithVersion(db, olapTable, dropPartitionOp,
+                                dropIds.get(dropPartitionOp.getPartitionName()));
+                        continue;
+                    }
+                    if (!olapTable.writeLockIfExist()) {
+                        continue;
+                    }
+                    try {
+                        if (VariableMgr.isDynamicPartitionDropProtectionEnabled()) {
+                            logDynamicPartitionDropProtection(db, olapTable);
+                            break;
+                        }
+                        Env.getCurrentEnv().dropPartition(db, olapTable, dropPartitionOp);
+                    } finally {
+                        olapTable.writeUnlock();
+                    }
                 } catch (Exception e) {
                     recordDropPartitionFailedMsg(db.getFullName(), tableName, e.getMessage(), olapTable.getId());
                     LOG.warn("db [{}-{}], table [{}-{}]'s dynamic partition has error",
@@ -829,8 +851,6 @@ public class DynamicPartitionScheduler extends MasterDaemon {
                     if (executeFirstTime) {
                         throw new DdlException(e.getMessage());
                     }
-                } finally {
-                    olapTable.writeUnlock();
                 }
             }
 
@@ -907,7 +927,7 @@ public class DynamicPartitionScheduler extends MasterDaemon {
                 throw new Exception("debug point FE.DynamicPartitionScheduler.before.commitCloudPartition");
             }
             Env.getCurrentInternalCatalog().afterCreatePartitions(db.getId(), olapTable.getId(),
-                    succeedPartitionIds, indexIds, true /* isCreateTable */, false /* isBatchCommit */, olapTable);
+                    succeedPartitionIds, indexIds, false /* isCreateTable */, false /* isBatchCommit */, olapTable);
             LOG.info("begin write edit log to add partitions in batch, "
                     + "numPartitions: {}, db: {}, table: {}, tableId: {}",
                     batchPartsInfo.size(), db.getFullName(), tableName, olapTable.getId());

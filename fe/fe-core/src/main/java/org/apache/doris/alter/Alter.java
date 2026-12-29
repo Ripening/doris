@@ -38,6 +38,7 @@ import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.cloud.alter.CloudSchemaChangeHandler;
+import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
@@ -313,13 +314,25 @@ public class Alter {
         } else if (currentAlterOps.hasPartitionOp()) {
             Preconditions.checkState(!alterOps.isEmpty());
             for (AlterOp alterOp : alterOps) {
+                if (Config.isCloudMode() && !Config.enable_check_compatibility_mode
+                        && !(olapTable instanceof MTMV)
+                        && Env.getCurrentInternalCatalog() instanceof CloudInternalCatalog cloud) {
+                    if (alterOp instanceof DropPartitionOp drop && !drop.isTempPartition() && !drop.isForceDrop()) {
+                        cloud.dropPartitionWithVersion(db, olapTable, drop, null);
+                        continue;
+                    }
+                    if (alterOp instanceof ReplacePartitionOp replace && !replace.isForceDropOldPartition()) {
+                        cloud.replacePartitionsWithVersion(db, olapTable, replace);
+                        continue;
+                    }
+                }
                 olapTable.writeLockOrDdlException();
                 try {
                     if (alterOp instanceof DropPartitionOp) {
                         if (!((DropPartitionOp) alterOp).isTempPartition()) {
                             DynamicPartitionUtil.checkAlterAllowed(olapTable);
                         }
-                        Env.getCurrentEnv().dropPartition(db, olapTable, ((DropPartitionOp) alterOp));
+                        Env.getCurrentEnv().dropPartition(db, olapTable, (DropPartitionOp) alterOp);
                     } else if (alterOp instanceof ReplacePartitionOp) {
                         Env.getCurrentEnv().replaceTempPartition(db, olapTable, (ReplacePartitionOp) alterOp);
                     } else if (alterOp instanceof ModifyPartitionOp) {
@@ -773,6 +786,9 @@ public class Alter {
         if (newTable.getType() != TableType.OLAP) {
             throw new MetaNotFoundException("Type of " + newTblName + " doesn't match, expected a regular OLAP table");
         }
+        if (newTable.isTemporary()) {
+            throw new DdlException("Do not support replace with temporary table");
+        }
         processReplaceTable(db, origTable, newTblName, clause.isSwapTable(), clause.isForce(), bindings);
     }
 
@@ -784,6 +800,26 @@ public class Alter {
 
     private void processReplaceTable(Database db, OlapTable origTable, String newTblName,
             boolean swapTable, boolean isForce, ReplaceTableBindings bindings) throws UserException {
+        if (bindings != null && Config.isCloudMode() && !Config.enable_check_compatibility_mode
+                && Env.getCurrentInternalCatalog() instanceof CloudInternalCatalog cloud) {
+            OlapTable replacement = (OlapTable) bindings.replacement().table();
+            List<OlapTable> targets = swapTable ? List.of(origTable, replacement) : List.of(replacement);
+            for (int attempt = 0; attempt < CloudInternalCatalog.TABLE_VERSION_ATTEMPTS; attempt++) {
+                List<Long> versions = cloud.requestTableVersions(db.getId(), targets);
+                if (tryReplaceTable(db, origTable, newTblName, swapTable, isForce, bindings, targets, versions)) {
+                    CloudInternalCatalog.pushTableVersions(db.getId(), targets, versions);
+                    return;
+                }
+            }
+            throw new DdlException("Table version changed during REPLACE TABLE, please retry");
+        }
+        tryReplaceTable(db, origTable, newTblName, swapTable, isForce, bindings, List.of(), List.of());
+    }
+
+    // The target order follows the statement, independently of the table ID lock order.
+    private boolean tryReplaceTable(Database db, OlapTable origTable, String newTblName,
+            boolean swapTable, boolean isForce, ReplaceTableBindings bindings,
+            List<OlapTable> targets, List<Long> versions) throws UserException {
         db.writeLockOrDdlException();
         try {
             Table newTbl = bindings == null
@@ -799,6 +835,9 @@ public class Alter {
             try {
                 if (bindings != null) {
                     checkReplaceTableBindings(db, bindings);
+                }
+                if (!CloudInternalCatalog.versionsAreFresh(targets, versions)) {
+                    return false;
                 }
                 String oldTblName = origTable.getName();
                 // First, we need to check whether the table to be operated on can be renamed
@@ -816,13 +855,29 @@ public class Alter {
                 // write edit log
                 ReplaceTableOperationLog log = new ReplaceTableOperationLog(db.getId(),
                         origTable.getId(), oldTblName, olapNewTbl.getId(), newTblName, swapTable, isForce);
+                if (Config.isNotCloudMode()) {
+                    log.setTableVersions(swapTable ? origTable.getNextVersion() : 0,
+                            olapNewTbl.getNextVersion(), System.currentTimeMillis());
+                    applyReplaceTableVersions(origTable, olapNewTbl, log);
+                }
                 Env.getCurrentEnv().getEditLog().logReplaceTable(log);
+                for (int i = 0; i < targets.size(); i++) {
+                    targets.get(i).setCachedTableVersion(versions.get(i));
+                }
                 LOG.info("finish replacing table {} with table {}, is swap: {}", oldTblName, newTblName, swapTable);
             } finally {
                 MetaLockUtils.writeUnlockTables(tableList);
             }
         } finally {
             db.writeUnlock();
+        }
+        return true;
+    }
+
+    private void applyReplaceTableVersions(OlapTable origTable, OlapTable newTable, ReplaceTableOperationLog log) {
+        newTable.updateVisibleVersionAndTime(log.getNewTblVersion(), log.getTableVersionTime());
+        if (log.isSwapTable()) {
+            origTable.updateVisibleVersionAndTime(log.getOrigTblVersion(), log.getTableVersionTime());
         }
     }
 
@@ -858,6 +913,14 @@ public class Alter {
         MetaLockUtils.writeLockTablesOrMetaException(tableList);
         try {
             replaceTableInternal(db, origTable, newTbl, log.isSwapTable(), true, log.isForce());
+            if (Config.isNotCloudMode() && log.getNewTblVersion() > 0) {
+                applyReplaceTableVersions(origTable, newTbl, log);
+            } else if (Config.isCloudMode()) {
+                newTbl.invalidateCachedTableVersion();
+                if (log.isSwapTable()) {
+                    origTable.invalidateCachedTableVersion();
+                }
+            }
         } catch (DdlException e) {
             LOG.warn("should not happen", e);
         } finally {

@@ -43,6 +43,16 @@ public class SetPartitionVersionOperationLog implements Writable {
     @SerializedName(value = "visibleVersion")
     private long visibleVersion;
 
+    @SerializedName(value = "tableVersion")
+    private long tableVersion;
+    @SerializedName(value = "tableVersionTime")
+    private long tableVersionTime;
+
+    public void setTableVersion(long version, long time) {
+        tableVersion = version;
+        tableVersionTime = time;
+    }
+
     public SetPartitionVersionOperationLog(String database, String table, long partitionId, long visibleVersion) {
         this.database = database;
         this.table = table;

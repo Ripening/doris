@@ -40,6 +40,7 @@ import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.RowTtlConfig;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.TableAttributes;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletBinlogConfig;
@@ -61,15 +62,21 @@ import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.util.ColumnsUtil;
+import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionOp;
 import org.apache.doris.proto.OlapCommon;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.proto.OlapFile.EncryptionAlgorithmPB;
 import org.apache.doris.proto.Types;
+import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.system.SystemInfoService;
@@ -99,6 +106,8 @@ import java.util.stream.Collectors;
 
 public class CloudInternalCatalog extends InternalCatalog {
     private static final Logger LOG = LogManager.getLogger(CloudInternalCatalog.class);
+
+    public static final int TABLE_VERSION_ATTEMPTS = 3;
 
     public CloudInternalCatalog() {
         super();
@@ -318,6 +327,175 @@ public class CloudInternalCatalog extends InternalCatalog {
             throw new DdlException(operation + " failed: " + status.getMsg());
         }
         return response;
+    }
+
+    @Override
+    public void recoverPartition(String dbName, String tableName, String partitionName,
+            String newPartitionName, long partitionId) throws DdlException {
+        if (Config.enable_check_compatibility_mode) {
+            super.recoverPartition(dbName, tableName, partitionName, newPartitionName, partitionId);
+            return;
+        }
+        Database db = getDbOrDdlException(dbName);
+        OlapTable table = db.getOlapTableOrDdlException(tableName);
+        long targetId;
+        table.readLock();
+        try {
+            checkRecoverPartitionName(table, partitionName, newPartitionName);
+            targetId = Env.getCurrentRecycleBin().getRecoverPartitionId(table, partitionName, partitionId,
+                    newPartitionName);
+        } finally {
+            table.readUnlock();
+        }
+
+        changePartitions(db, table, tableName, () -> {
+            checkRecoverPartitionName(table, partitionName, newPartitionName);
+            Env.getCurrentRecycleBin().recoverPartition(db.getId(), table, partitionName, targetId, newPartitionName);
+        });
+    }
+
+    /**
+     * Drop a non-force formal partition without holding metadata locks around MS calls.
+     * The scheduler passes the ID selected under its read lock. Manual ALTER passes null.
+     */
+    public void dropPartitionWithVersion(Database db, OlapTable table, DropPartitionOp op, Long scheduledId)
+            throws DdlException {
+        String name = op.getPartitionName();
+        String tableName;
+        Partition target;
+        table.readLock();
+        try {
+            tableName = table.getName();
+            if (scheduledId == null) {
+                DynamicPartitionUtil.checkAlterAllowed(table);
+            }
+            table.checkNormalStateForAlter();
+            target = table.getPartition(name, false);
+            if (scheduledId != null && (target == null || target.getId() != scheduledId
+                    || VariableMgr.isDynamicPartitionDropProtectionEnabled())) {
+                return;
+            }
+            if (target == null && op.isSetIfExists()) {
+                return;
+            }
+        } finally {
+            table.readUnlock();
+        }
+        if (target == null) {
+            ErrorReport.reportDdlException(ErrorCode.ERR_DROP_PARTITION_NON_EXISTENT, name);
+            return;
+        }
+        changePartitions(db, table, tableName, () -> {
+            if (scheduledId == null) {
+                DynamicPartitionUtil.checkAlterAllowed(table);
+            } else if (VariableMgr.isDynamicPartitionDropProtectionEnabled()) {
+                throw new DdlException("Dynamic partition drop protection enabled");
+            }
+            if (table.getPartition(name, false) != target) {
+                throw new DdlException("Partition changed before DROP PARTITION: " + name);
+            }
+            dropPartition(db, table, op, true);
+        });
+    }
+
+    /** Ordinary non-force ALTER only. INSERT OVERWRITE already holds the table lock. */
+    public void replacePartitionsWithVersion(Database db, OlapTable table, ReplacePartitionOp op)
+            throws DdlException {
+        String tableName;
+        List<Partition> targets;
+        table.readLock();
+        try {
+            tableName = table.getName();
+            targets = Env.getReplacePartitions(table, op);
+        } finally {
+            table.readUnlock();
+        }
+        changePartitions(db, table, tableName, () -> {
+            table.checkNormalStateForAlter();
+            List<Partition> current = Env.getReplacePartitions(table, op);
+            for (int i = 0; i < targets.size(); i++) {
+                if (targets.get(i).getId() != current.get(i).getId()) {
+                    throw new DdlException("Partitions changed before REPLACE PARTITION");
+                }
+            }
+            Env.getCurrentEnv().replaceTempPartition(db, table, op, true);
+        });
+    }
+
+    @FunctionalInterface
+    private interface PartitionChange {
+        void apply() throws DdlException;
+    }
+
+    private void checkTableBinding(Database db, OlapTable table, String tableName) throws DdlException {
+        if (getDbNullable(db.getFullName()) != db || db.getTableNullable(tableName) != table
+                || db.getTableNullable(table.getId()) != table) {
+            throw new DdlException("Table changed during partition operation, please retry");
+        }
+    }
+
+    private void changePartitions(Database db, OlapTable table, String tableName,
+            PartitionChange change) throws DdlException {
+        List<OlapTable> tables = List.of(table);
+        for (int attempt = 0; attempt < TABLE_VERSION_ATTEMPTS; attempt++) {
+            List<Long> versions = requestTableVersions(db.getId(), tables);
+            table.writeLockOrDdlException();
+            try {
+                checkTableBinding(db, table, tableName);
+                if (!versionsAreFresh(tables, versions)) {
+                    continue;
+                }
+                change.apply();
+                table.setCachedTableVersion(versions.get(0));
+            } finally {
+                table.writeUnlock();
+            }
+            pushTableVersions(db.getId(), tables, versions);
+            return;
+        }
+        throw new DdlException("Table version changed during partition operation, please retry");
+    }
+
+    /** Request in business order, outside all metadata locks. Do not publish the response yet. */
+    public List<Long> requestTableVersions(long dbId, List<OlapTable> tables) throws DdlException {
+        Cloud.UpdateTableVersionRequest request = Cloud.UpdateTableVersionRequest.newBuilder()
+                .setCloudUniqueId(Config.cloud_unique_id)
+                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
+                .setDbId(dbId)
+                .addAllTableIds(tables.stream().map(OlapTable::getId).collect(Collectors.toList()))
+                .build();
+        Cloud.UpdateTableVersionResponse response;
+        try {
+            response = MetaServiceProxy.getInstance().updateTableVersion(request);
+        } catch (RpcException e) {
+            throw new DdlException("Failed to update table version: " + e.getMessage(), e);
+        }
+        if (!response.hasStatus() || !response.getStatus().hasCode()
+                || response.getStatus().getCode() != Cloud.MetaServiceCode.OK
+                || response.getTableVersionsCount() != tables.size()
+                || response.getTableVersionsList().stream().anyMatch(v -> v <= 0)) {
+            throw new DdlException("Invalid update_table_version response: " + response.getStatus());
+        }
+        return response.getTableVersionsList();
+    }
+
+    /** Call with all target write locks held. A reader may already have paired a version with old data. */
+    public static boolean versionsAreFresh(List<OlapTable> tables, List<Long> versions) {
+        for (int i = 0; i < tables.size(); i++) {
+            long observed = tables.get(i).getCachedTableVersion();
+            if (versions.get(i) <= Math.max(TableAttributes.TABLE_INIT_VERSION, observed)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Push only after the whole change is journaled and the locks have been released. */
+    public static void pushTableVersions(long dbId, List<OlapTable> tables, List<Long> versions) {
+        CloudEnv env = (CloudEnv) Env.getCurrentEnv();
+        for (int i = 0; i < tables.size(); i++) {
+            env.getCloudFEVersionSynchronizer().pushVersionAsync(dbId, tables.get(i), versions.get(i));
+        }
     }
 
     // BEGIN CREATE TABLE
@@ -833,7 +1011,8 @@ public class CloudInternalCatalog extends InternalCatalog {
                         .pushVersionAsync(dbId, olapTable, tableVersion);
             }
         } else {
-            long tableVersion = commitPartition(dbId, tableId, partitionIds, indexIds, enableTso);
+            // TRUNCATE recreates the table's partitions with isCreateTable=true. Empty ADDs pass false.
+            long tableVersion = commitPartition(dbId, tableId, partitionIds, indexIds, enableTso, isCreateTable);
             if (olapTable != null && tableVersion > 0) {
                 olapTable.setCachedTableVersion(tableVersion);
                 ((CloudEnv) Env.getCurrentEnv()).getCloudFEVersionSynchronizer()
@@ -908,11 +1087,12 @@ public class CloudInternalCatalog extends InternalCatalog {
      */
     public long commitPartition(long dbId, long tableId, List<Long> partitionIds, List<Long> indexIds)
             throws DdlException {
-        return commitPartition(dbId, tableId, partitionIds, indexIds, false);
+        // RESTORE publishes existing data, unlike ADD [TEMPORARY] PARTITION.
+        return commitPartition(dbId, tableId, partitionIds, indexIds, false, true);
     }
 
     private long commitPartition(long dbId, long tableId, List<Long> partitionIds, List<Long> indexIds,
-            boolean enableTso) throws DdlException {
+            boolean enableTso, boolean updateTableVersion) throws DdlException {
         if (Config.enable_check_compatibility_mode) {
             LOG.info("skip committing partitions in check compatibility mode");
             return 0;
@@ -925,6 +1105,7 @@ public class CloudInternalCatalog extends InternalCatalog {
         partitionRequestBuilder.setDbId(dbId);
         partitionRequestBuilder.setTableId(tableId);
         partitionRequestBuilder.setEnableTso(enableTso);
+        partitionRequestBuilder.setNeedUpdateTableVersion(updateTableVersion);
         if (partitionIds != null) {
             partitionRequestBuilder.addAllPartitionIds(partitionIds);
         }
@@ -1179,7 +1360,7 @@ public class CloudInternalCatalog extends InternalCatalog {
     }
 
     @Override
-    public void erasePartitionDropBackendReplicas(List<Partition> partitions) {
+    public void erasePartitionDropBackendReplicas(List<Partition> partitions, boolean tableVersionUpdated) {
         if (!Env.getCurrentEnv().isMaster() || partitions.isEmpty()) {
             return;
         }
@@ -1196,8 +1377,8 @@ public class CloudInternalCatalog extends InternalCatalog {
                 }
             }
             partitionIds.add(partition.getId());
-            if (partition.hasData()) {
-                // Update table version only when deleting non-empty partitions
+            // A logical drop may already have invalidated readers before this physical cleanup.
+            if (!tableVersionUpdated && partition.hasData()) {
                 needUpdateTableVersion = true;
             }
         }

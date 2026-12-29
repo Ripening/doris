@@ -22,6 +22,7 @@ import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.gson.annotations.SerializedName;
+import lombok.Getter;
 
 import java.io.DataInput;
 import java.io.DataOutput;
@@ -42,6 +43,15 @@ public class ReplaceTableOperationLog implements Writable {
     private boolean swapTable;
     @SerializedName(value = "isForce")
     private boolean isForce = true; // older version it was force. so keep same.
+    @Getter
+    @SerializedName(value = "origTblVersion")
+    private long origTblVersion;
+    @Getter
+    @SerializedName(value = "newTblVersion")
+    private long newTblVersion;
+    @Getter
+    @SerializedName(value = "tableVersionTime")
+    private long tableVersionTime;
 
     public ReplaceTableOperationLog(long dbId, long origTblId,
             String origTblName, long newTblId, String newTblName,
@@ -81,6 +91,12 @@ public class ReplaceTableOperationLog implements Writable {
 
     public boolean isForce() {
         return isForce;
+    }
+
+    public void setTableVersions(long origTblVersion, long newTblVersion, long tableVersionTime) {
+        this.origTblVersion = origTblVersion;
+        this.newTblVersion = newTblVersion;
+        this.tableVersionTime = tableVersionTime;
     }
 
     public String toJson() {

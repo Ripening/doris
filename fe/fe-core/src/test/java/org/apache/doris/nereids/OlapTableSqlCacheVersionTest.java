@@ -162,6 +162,19 @@ class OlapTableSqlCacheVersionTest {
     }
 
     @Test
+    void testCloudPartitionedMetadataAggregateSkipsSqlCache() {
+        OlapTable table = cacheableTable();
+        SqlCacheContext context = new SqlCacheContext(UserIdentity.ROOT);
+        context.addUsedTable(table);
+        try (MockedStatic<Config> config = Mockito.mockStatic(Config.class)) {
+            config.when(Config::isCloudMode).thenReturn(true);
+            Assertions.assertTrue(context.supportSqlCache());
+            context.useOlapTableVersion(table);
+            Assertions.assertFalse(context.supportSqlCache());
+        }
+    }
+
+    @Test
     void testVariableAwareCacheKeysRetainTableVersionInBothBindingOrders() throws Exception {
         OlapTable table = cacheableTable();
         Variable variable = new Variable("partition_id", VariableType.USER, new IntegerLiteral(1));

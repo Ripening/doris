@@ -713,22 +713,19 @@ public class InternalCatalog implements CatalogIf<Database> {
         OlapTable olapTable = db.getOlapTableOrDdlException(tableName);
         olapTable.writeLockOrDdlException();
         try {
-            if (Strings.isNullOrEmpty(newPartitionName)) {
-                if (olapTable.getPartition(partitionName) != null) {
-                    throw new DdlException("partition[" + partitionName + "] "
-                            + "already exist in table[" + tableName + "]");
-                }
-            } else {
-                if (olapTable.getPartition(newPartitionName) != null) {
-                    throw new DdlException("partition[" + newPartitionName + "] "
-                            + "already exist in table[" + tableName + "]");
-                }
-            }
-
+            checkRecoverPartitionName(olapTable, partitionName, newPartitionName);
             Env.getCurrentRecycleBin().recoverPartition(db.getId(), olapTable, partitionName,
                                                             partitionId, newPartitionName);
         } finally {
             olapTable.writeUnlock();
+        }
+    }
+
+    protected static void checkRecoverPartitionName(OlapTable table, String partitionName, String newPartitionName)
+            throws DdlException {
+        String name = Strings.isNullOrEmpty(newPartitionName) ? partitionName : newPartitionName;
+        if (table.getPartition(name) != null) {
+            throw new DdlException("partition[" + name + "] already exist in table[" + table.getName() + "]");
         }
     }
 
@@ -1214,6 +1211,11 @@ public class InternalCatalog implements CatalogIf<Database> {
     }
 
     public void erasePartitionDropBackendReplicas(List<Partition> partitions) {
+        erasePartitionDropBackendReplicas(partitions, false);
+    }
+
+    /** Physical cleanup must still run when the logical change already advanced the table version. */
+    public void erasePartitionDropBackendReplicas(List<Partition> partitions, boolean tableVersionUpdated) {
         // no need send be delete task, when be report its tablets, fe will send delete task then.
     }
 
@@ -2131,6 +2133,12 @@ public class InternalCatalog implements CatalogIf<Database> {
     }
 
     public void dropPartition(Database db, OlapTable olapTable, DropPartitionOp dropPartitionOp) throws DdlException {
+        dropPartition(db, olapTable, dropPartitionOp, false);
+    }
+
+    /** Keep the same version decision in the recycle entry and its journal record. */
+    public void dropPartition(Database db, OlapTable olapTable, DropPartitionOp dropPartitionOp,
+            boolean tableVersionUpdated) throws DdlException {
         Preconditions.checkArgument(olapTable.isWriteLockHeldByCurrentThread());
 
         String partitionName = dropPartitionOp.getPartitionName();
@@ -2172,34 +2180,34 @@ public class InternalCatalog implements CatalogIf<Database> {
                     new BaseTableInfo(olapTable), Collections.singletonMap(partitionName, partition.getId()),
                     "Base table partition was dropped without changelog");
         }
-        dropPartitionWithoutCheck(db, olapTable, partitionName, isTempPartition, isForceDrop);
+        dropPartitionWithoutCheck(db, olapTable, partitionName, isTempPartition, isForceDrop, tableVersionUpdated);
     }
 
     // drop partition without any check, the caller should hold the table write lock.
     public void dropPartitionWithoutCheck(Database db, OlapTable olapTable, String partitionName,
             boolean isTempPartition, boolean isForceDrop) throws DdlException {
+        dropPartitionWithoutCheck(db, olapTable, partitionName, isTempPartition, isForceDrop, false);
+    }
+
+    private void dropPartitionWithoutCheck(Database db, OlapTable olapTable, String partitionName,
+            boolean isTempPartition, boolean isForceDrop, boolean tableVersionUpdated) throws DdlException {
         Partition partition = null;
         long recycleTime = -1;
         if (isTempPartition) {
             partition = olapTable.dropTempPartition(partitionName, true);
         } else {
-            partition = olapTable.dropPartition(db.getId(), partitionName, isForceDrop);
+            partition = olapTable.dropPartition(db.getId(), partitionName, isForceDrop, tableVersionUpdated);
             if (!isForceDrop && partition != null) {
                 recycleTime = Env.getCurrentRecycleBin().getRecycleTimeById(partition.getId());
             }
         }
 
-        // In cloud mode, the internal partition deletion logic will update the table version,
-        // so here we only need to handle non-cloud mode.
         long version = 0L;
         long versionTime = olapTable.getVisibleVersionTime();
-        // Only update table version if drop a non-empty partition
-        if (partition != null && partition.hasData()) {
+        if (Config.isNotCloudMode() && partition != null && partition.hasData()) {
             versionTime = System.currentTimeMillis();
-            if (Config.isNotCloudMode()) {
-                version = olapTable.getNextVersion();
-                olapTable.updateVisibleVersionAndTime(version, versionTime);
-            }
+            version = olapTable.getNextVersion();
+            olapTable.updateVisibleVersionAndTime(version, versionTime);
         }
         if (partition != null && !isTempPartition) {
             Env.getCurrentEnv().onTableChanged(olapTable);
@@ -2225,6 +2233,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         long partitionId = partition == null ? -1L : partition.getId();
         DropPartitionInfo info = new DropPartitionInfo(db.getId(), olapTable.getId(), partitionId, partitionName,
                 isTempPartition, isForceDrop, recycleTime, version, versionTime);
+        info.setTableVersionUpdated(tableVersionUpdated);
         Env.getCurrentEnv().getEditLog().logDropPartition(info);
         LOG.info("succeed in dropping partition[{}], table : [{}-{}], is temp : {}, is force : {}",
                 partitionName, olapTable.getId(), olapTable.getName(), isTempPartition, isForceDrop);
@@ -2239,12 +2248,16 @@ public class InternalCatalog implements CatalogIf<Database> {
             if (info.isTempPartition()) {
                 olapTable.dropTempPartition(info.getPartitionName(), true);
             } else {
-                partition = olapTable.dropPartition(info.getDbId(), info.getPartitionName(), info.isForceDrop());
+                partition = olapTable.dropPartition(info.getDbId(), info.getPartitionName(), info.isForceDrop(),
+                        info.isTableVersionUpdated());
                 if (!info.isForceDrop() && partition != null && info.getRecycleTime() != 0) {
                     Env.getCurrentRecycleBin().setRecycleTimeByIdForReplay(partition.getId(), info.getRecycleTime());
                 }
             }
             if (partition != null && !info.isTempPartition()) {
+                if (Config.isCloudMode() && !info.isForceDrop()) {
+                    olapTable.invalidateCachedTableVersion();
+                }
                 Env.getCurrentEnv().onTableChanged(olapTable);
             }
             olapTable.updateVisibleVersionAndTime(info.getVersion(), info.getVersionTime());

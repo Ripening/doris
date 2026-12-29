@@ -41,6 +41,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.cache.NereidsSortedPartitionsCacheManager;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.io.Writable;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.JournalEntity;
@@ -64,6 +65,7 @@ import org.apache.doris.persist.CreateTableInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.RecoverInfo;
+import org.apache.doris.persist.ReplacePartitionOperationLog;
 import org.apache.doris.persist.ReplaceTableOperationLog;
 import org.apache.doris.persist.SetPartitionVersionOperationLog;
 import org.apache.doris.persist.TableInfo;
@@ -104,6 +106,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.LongConsumer;
 
 class TableCacheInvalidationTest extends TestWithFeService {
@@ -566,9 +569,41 @@ class TableCacheInvalidationTest extends TestWithFeService {
         Assertions.assertTrue(aggregates.invalidated.contains(target.getId()));
     }
 
+    @Test
+    void replayEmptyPartitionReplacementInvalidatesSortedRangesBeforeNotification() throws Exception {
+        executeNereidsSql("ALTER TABLE cache_replay.target ADD TEMPORARY PARTITION tp VALUES LESS THAN (10)");
+        warmBothTables();
+        long version = target.getVisibleVersion();
+        ReplacePartitionOperationLog log = new ReplacePartitionOperationLog(database.getId(), database.getFullName(),
+                target.getId(), target.getName(), ImmutableList.of("p1"), ImmutableList.of("tp"),
+                ImmutableList.of(target.getPartition("p1").getId()), true, false, 0L, 0L, false);
+
+        // Check the interval after replay releases the table lock and before EditLog calls onTableChanged.
+        Env.getCurrentEnv().replayReplaceTempPartition(log);
+        Assertions.assertEquals(version, target.getVisibleVersion());
+        NereidsSortedPartitionsCacheManager sorted = Env.getCurrentEnv().getSortedPartitionsCacheManager();
+        Assertions.assertFalse(sorted.containsTable(InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target"));
+        Assertions.assertTrue(sorted.containsTable(InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "control"));
+    }
+
+    private void prepareRecoveryTable(boolean cloudMode) {
+        if (!cloudMode) {
+            return;
+        }
+        // The fixture creates ordinary tables before runWithCloudMode switches the recovery path.
+        Deencapsulation.setField(target, "versionLock", new ReentrantReadWriteLock(true));
+        for (Partition partition : target.getAllPartitions()) {
+            CloudPartition cloud = Mockito.spy(new CloudPartition(partition.getId(), partition.getName(),
+                    partition.getBaseIndex(), partition.getDistributionInfo(), database.getId(), target.getId()));
+            Mockito.doReturn(partition.getVisibleVersion()).when(cloud).getVisibleVersionFromMs(Mockito.anyBoolean());
+            target.addPartition(cloud);
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({"false", "true"})
     void recoverPartitionInvalidatesOnlyTargetTable(boolean cloudMode) throws Exception {
+        prepareRecoveryTable(cloudMode);
         MTMV mvTarget = createAndWarmMtmv("mv_recover_target", "SELECT id FROM cache_replay.target");
         MTMV mvControl = createAndWarmMtmv("mv_recover_control", "SELECT id FROM cache_replay.control");
         long mvTargetSchemaVersionBefore = mvTarget.getSchemaChangeVersion();
@@ -631,6 +666,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
     @ParameterizedTest
     @CsvSource({"false", "true"})
     void replayRecoverPartitionInvalidatesOnlyTargetTable(boolean cloudMode) throws Exception {
+        prepareRecoveryTable(cloudMode);
         MTMV mvTarget = createAndWarmMtmv("mv_replay_recover_target", "SELECT id FROM cache_replay.target");
         MTMV mvControl = createAndWarmMtmv("mv_replay_recover_control", "SELECT id FROM cache_replay.control");
 
@@ -1018,8 +1054,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
     private void assertOnlyTargetMtmvInvalidated(MTMV mvTarget, MTMV mvControl, boolean cloudMode,
             long mvTargetSchemaVersionBefore, long mvControlSchemaVersionBefore) {
         if (cloudMode) {
-            // Cloud partition recovery does not advance MetaService table version; keep MTMV
-            // rewrite plans and snapshots untouched (matching pre-change invalidCacheForCloud).
+            // The local Cloud recovery hook leaves MTMV rewrite plans and snapshots untouched.
             Assertions.assertNotNull(Env.getCurrentEnv().getMtmvCacheManager().getIfPresent(mvTarget.getId(), true),
                     "Cloud partition recovery must not evict dependent MTMV rewrite cache");
         } else {

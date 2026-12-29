@@ -172,6 +172,29 @@ public class CatalogRecycleBinTest extends TestWithFeService {
     }
 
     @Test
+    public void testTableVersionMarkerSurvivesRecycleBinImage() throws Exception {
+        CatalogRecycleBin bin = new CatalogRecycleBin();
+        for (long id : List.of(41L, 42L)) {
+            Database db = CatalogTestUtil.createSimpleDb(1L, 2L, id, 3L, 4L, 1L);
+            Partition partition = ((OlapTable) db.getTable(2L).orElseThrow()).getPartition(id);
+            Assertions.assertTrue(bin.recyclePartition(1L, 2L, "t", partition, null, null,
+                    new DataProperty(TStorageMedium.HDD), new ReplicaAllocation((short) 1), false, true, null, id == 41));
+        }
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        bin.write(new DataOutputStream(bytes));
+        CatalogRecycleBin restored = CatalogRecycleBin.read(new DataInputStream(
+                new ByteArrayInputStream(bytes.toByteArray())));
+        Env replayEnv = Mockito.mock(Env.class);
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(replayEnv);
+            restored.replayErasePartition(42L);
+            restored.replayErasePartition(41L);
+            Mockito.verify(replayEnv).onErasePartition(Mockito.argThat(p -> p.getId() == 42L), Mockito.eq(false));
+            Mockito.verify(replayEnv).onErasePartition(Mockito.argThat(p -> p.getId() == 41L), Mockito.eq(true));
+        }
+    }
+
+    @Test
     public void testReadRecycleBinDatabaseDoesNotRegisterNereidsFunctions() throws Exception {
         CatalogRecycleBin recycleBin = Env.getCurrentRecycleBin();
         String dbName = "recycle_db_with_python_udf";

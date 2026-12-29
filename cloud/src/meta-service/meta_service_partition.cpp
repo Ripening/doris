@@ -1456,6 +1456,18 @@ void MetaServiceImpl::commit_partition_internal(const PartitionRequest* request,
         return;
     }
 
+    // ADD [TEMPORARY] PARTITION creates no visible rows. Old FEs omit this flag and
+    // RESTORE still needs an increment. The commit-partition log only recycles the
+    // previous table version, so there is no such log to write for an empty ADD.
+    if (request->has_need_update_table_version() && !request->need_update_table_version()) {
+        err = txn->commit();
+        if (err != TxnErrorCode::TXN_OK) {
+            code = cast_as<ErrCategory::COMMIT>(err);
+            msg = fmt::format("failed to commit txn: {}", err);
+        }
+        return;
+    }
+
     // update table versions
     if (is_versioned_read) {
         // Read the table version, to build the operation log visible version range.
@@ -1858,6 +1870,110 @@ void MetaServiceImpl::check_kv(::google::protobuf::RpcController* controller,
         msg = "not support op";
         return;
     };
+}
+
+void MetaServiceImpl::update_table_version(::google::protobuf::RpcController* controller,
+                                           const UpdateTableVersionRequest* request,
+                                           UpdateTableVersionResponse* response,
+                                           ::google::protobuf::Closure* done) {
+    RPC_PREPROCESS(update_table_version, get, put);
+    instance_id = get_instance_id(resource_mgr_, request->cloud_unique_id());
+    if (instance_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty instance_id";
+        return;
+    }
+    RPC_RATE_LIMIT(update_table_version)
+
+    if (request->db_id() <= 0 || request->table_ids().empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty db_id or table_ids";
+        return;
+    }
+
+    std::unordered_set<int64_t> ids;
+    for (auto id : request->table_ids()) {
+        if (id <= 0 || !ids.insert(id).second) {
+            code = MetaServiceCode::INVALID_ARGUMENT;
+            msg = "invalid or duplicate table id";
+            return;
+        }
+    }
+
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::CREATE>(err);
+        msg = "failed to create txn";
+        return;
+    }
+
+    CloneChainReader reader(instance_id, resource_mgr_.get());
+    bool is_versioned_read = is_version_read_enabled(instance_id);
+    if (is_versioned_read) {
+        txn->enable_get_versionstamp();
+    }
+    for (int64_t table_id : request->table_ids()) {
+        if (is_versioned_read) {
+            Versionstamp previous;
+            err = reader.get_table_version(txn.get(), table_id, &previous, true);
+            if (err != TxnErrorCode::TXN_OK && err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
+                code = cast_as<ErrCategory::READ>(err);
+                msg = fmt::format("failed to get table version, err={}, table_id={}", err,
+                                  table_id);
+                return;
+            }
+        } else {
+            std::string ver_key = table_version_key({instance_id, request->db_id(), table_id});
+            std::string ver_val;
+            // The returned version must include concurrent writes committed before this DDL.
+            err = txn->get(ver_key, &ver_val);
+            int64_t table_version = 0;
+            if (err == TxnErrorCode::TXN_OK) {
+                if (!txn->decode_atomic_int(ver_val, &table_version)) {
+                    code = MetaServiceCode::PROTOBUF_PARSE_ERR;
+                    msg = fmt::format("malformed table version value, err={} table_id={}", err,
+                                      table_id);
+                    LOG(WARNING) << msg;
+                    return;
+                }
+            } else if (err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
+                code = cast_as<ErrCategory::READ>(err);
+                msg = fmt::format("failed to get table version, err={} table_id={}", err, table_id);
+                return;
+            }
+            response->add_table_versions(table_version + 1);
+        }
+        update_table_version(txn.get(), instance_id, request->db_id(), table_id);
+    }
+
+    if (is_version_write_enabled(instance_id)) {
+        OperationLogPB log;
+        if (is_versioned_read) {
+            log.set_min_timestamp(reader.min_read_version());
+        }
+        log.mutable_updated_table_ids()->CopyFrom(request->table_ids());
+        versioned::blob_put(txn.get(), versioned::log_key({instance_id}), log);
+    }
+    err = txn->commit();
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::COMMIT>(err);
+        msg = fmt::format("failed to commit txn: {}", err);
+        return;
+    }
+
+    if (is_versioned_read) {
+        Versionstamp vs;
+        err = txn->get_versionstamp(&vs);
+        if (err != TxnErrorCode::TXN_OK) {
+            code = cast_as<ErrCategory::READ>(err);
+            msg = fmt::format("failed to get kv txn versionstamp, err={}", err);
+            LOG(WARNING) << msg;
+            return;
+        }
+        for (int i = 0; i < request->table_ids_size(); ++i) {
+            response->add_table_versions(vs.version());
+        }
+    }
 }
 
 } // namespace doris::cloud

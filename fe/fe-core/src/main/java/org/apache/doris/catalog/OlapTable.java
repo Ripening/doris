@@ -1438,7 +1438,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     // This is a private method.
     // Call public "dropPartitionAndReserveTablet" and "dropPartition"
-    private Partition dropPartition(long dbId, String partitionName, boolean isForceDrop, boolean reserveTablets) {
+    private Partition dropPartition(long dbId, String partitionName, boolean isForceDrop, boolean reserveTablets,
+            boolean tableVersionUpdated) {
         // 1. If "isForceDrop" is false, the partition will be added to the Catalog Recyle bin, and all tablets of this
         //    partition will not be deleted.
         // 2. If "ifForceDrop" is true, the partition will be dropped immediately, but whether to drop the tablets
@@ -1452,23 +1453,29 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             bumpPartitionTopologyVersion();
             RecyclePartitionParam recyclePartitionParam = new RecyclePartitionParam();
             fillInfo(partition, recyclePartitionParam);
-            dropPartitionCommon(dbId, isForceDrop, recyclePartitionParam, partition, reserveTablets);
+            dropPartitionCommon(dbId, isForceDrop, recyclePartitionParam, partition, reserveTablets,
+                    tableVersionUpdated);
         }
         return partition;
     }
 
     public Partition dropPartitionAndReserveTablet(String partitionName) {
-        return dropPartition(-1, partitionName, true, true);
+        return dropPartition(-1, partitionName, true, true, false);
     }
 
     public Partition dropPartition(long dbId, String partitionName, boolean isForceDrop) {
-        return dropPartition(dbId, partitionName, isForceDrop, !isForceDrop);
+        return dropPartition(dbId, partitionName, isForceDrop, false);
+    }
+
+    /** Carry the Cloud DDL version decision into the new recycle entry. */
+    public Partition dropPartition(long dbId, String partitionName, boolean isForceDrop, boolean tableVersionUpdated) {
+        return dropPartition(dbId, partitionName, isForceDrop, !isForceDrop, tableVersionUpdated);
     }
 
     private void dropPartitionCommon(long dbId, boolean isForceDrop,
                                         RecyclePartitionParam recyclePartitionParam,
                                         Partition partition,
-                                        boolean reserveTablets) {
+                                        boolean reserveTablets, boolean tableVersionUpdated) {
         if (!isForceDrop) {
             // recycle partition
             if (partitionInfo.getType() == PartitionType.RANGE) {
@@ -1479,7 +1486,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                         recyclePartitionParam.replicaAlloc,
                         recyclePartitionParam.isInMemory,
                         recyclePartitionParam.isMutable,
-                        recyclePartitionParam.invertedIndexFileStorageFormat);
+                        recyclePartitionParam.invertedIndexFileStorageFormat, tableVersionUpdated);
 
             } else if (partitionInfo.getType() == PartitionType.LIST) {
                 // construct a dummy range
@@ -1500,7 +1507,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                         recyclePartitionParam.replicaAlloc,
                         recyclePartitionParam.isInMemory,
                         recyclePartitionParam.isMutable,
-                        recyclePartitionParam.invertedIndexFileStorageFormat);
+                        recyclePartitionParam.invertedIndexFileStorageFormat, tableVersionUpdated);
             } else {
                 // unpartition
                 // construct a dummy range and dummy list.
@@ -1520,7 +1527,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                         recyclePartitionParam.replicaAlloc,
                         recyclePartitionParam.isInMemory,
                         recyclePartitionParam.isMutable,
-                        recyclePartitionParam.invertedIndexFileStorageFormat);
+                        recyclePartitionParam.invertedIndexFileStorageFormat, tableVersionUpdated);
             }
         } else if (!reserveTablets) {
             Env.getCurrentEnv().onErasePartition(partition);
@@ -1538,7 +1545,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         Partition partition = recyclePartitionParam.partition;
         if (partition != null) {
             idToPartition.remove(partition.getId());
-            dropPartitionCommon(dbId, isForceDrop, recyclePartitionParam, partition, false);
+            dropPartitionCommon(dbId, isForceDrop, recyclePartitionParam, partition, false, false);
         }
         return partition;
     }
@@ -3197,7 +3204,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
      *
      */
     public List<Long> replaceTempPartitions(long dbId, List<String> partitionNames, List<String> tempPartitionNames,
-            boolean strictRange, boolean useTempPartitionName, boolean isForceDropOld) throws DdlException {
+            boolean strictRange, boolean useTempPartitionName, boolean isForceDropOld, boolean tableVersionUpdated)
+            throws DdlException {
         List<Long> replacedPartitionIds = Lists.newArrayList();
         // check partition items
         checkPartition(partitionNames, tempPartitionNames, strictRange);
@@ -3206,7 +3214,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         // 1. drop old partitions
         for (String partitionName : partitionNames) {
             replacedPartitionIds.add(nameToPartition.get(partitionName).getId());
-            dropPartition(dbId, partitionName, isForceDropOld);
+            dropPartition(dbId, partitionName, isForceDropOld, tableVersionUpdated);
         }
 
         // 2. add temp partitions' range info to rangeInfo, and remove them from tempPartitionInfo

@@ -172,8 +172,9 @@ public:
 
     int commit();
 
-private:
     int recycle_table_version(int64_t table_id);
+
+private:
     int recycle_tablet_meta(int64_t tablet_id);
     int recycle_tablet_load_stats(int64_t tablet_id);
     int recycle_tablet_compact_stats(int64_t tablet_id);
@@ -991,6 +992,13 @@ int InstanceRecycler::recycle_operation_log(Versionstamp log_version,
         if (oplog_stats) {
             recycled_counter = &oplog_stats->recycled_commit_txn;
         }
+    }
+
+    if (!operation_log.updated_table_ids().empty()) {
+        for (int64_t table_id : operation_log.updated_table_ids()) {
+            RETURN_ON_FAILURE(log_recycler.recycle_table_version(table_id));
+        }
+        ++recycle_log_count;
     }
 
     if (recycle_log_count > 1) {
